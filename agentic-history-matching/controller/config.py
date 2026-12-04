@@ -20,9 +20,10 @@ class RunConfig(BaseModel):
 
     output: Path | None = None
     model: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)]
+    adaptive_well: bool = Field(default=False, strict=True)
     realizations: int = Field(default=50, strict=True, ge=2)
     seed: int = Field(default=7, strict=True, ge=0)
-    max_evaluations: int = Field(default=3, strict=True, gt=0)
+    max_evaluations: int = Field(default=4, strict=True, gt=0)
     max_model_calls: int = Field(default=6, strict=True, gt=0)
 
     @field_validator("output", mode="before")

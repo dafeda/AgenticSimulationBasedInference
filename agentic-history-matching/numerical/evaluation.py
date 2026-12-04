@@ -2,8 +2,7 @@
 
 import numpy as np
 from numpy.typing import NDArray
-
-from numerical.geology import Family, decode_parameters
+from scipy.special import expit
 
 
 def predictive_ensemble(
@@ -22,6 +21,8 @@ def predictive_scores(
     ----------
     predictions_pa : numpy.ndarray
         Predictions with observation rows and realization columns.
+    observations_pa : numpy.ndarray
+        Observations in the same row order.
 
     Returns
     -------
@@ -58,36 +59,15 @@ def conditioning_rmse(
 
 
 def parameter_summary(
-    family: Family, parameters: NDArray[np.float64]
+    contrast_names: tuple[str, ...], parameters: NDArray[np.float64]
 ) -> dict[str, dict[str, float]]:
-    """Summarize the posterior in physical units.
-
-    Parameters
-    ----------
-    parameters : numpy.ndarray
-        Posterior parameters.
-
-    Returns
-    -------
-    dict
-        Parameter summaries, including joint band permeability.
-
-    Notes
-    -----
-    Band permeability is computed per realization before summarizing to
-    preserve parameter dependence.
-    """
-    physical = decode_parameters(family, parameters)
-    rows = {"background_md": physical[0]}
-    if family != Family.HOMOGENEOUS:
-        rows["band_ratio"] = physical[1]
-        rows["band_md"] = physical[0] * physical[1]
+    """Summarize each fitted fault contrast in physical units."""
     return {
         name: {
-            "mean": float(values.mean()),
-            "median": float(np.median(values)),
-            "q05": float(np.quantile(values, 0.05)),
-            "q95": float(np.quantile(values, 0.95)),
+            "mean": float(contrast.mean()),
+            "median": float(np.median(contrast)),
+            "q05": float(np.quantile(contrast, 0.05)),
+            "q95": float(np.quantile(contrast, 0.95)),
         }
-        for name, values in rows.items()
+        for name, contrast in zip(contrast_names, expit(parameters), strict=True)
     }

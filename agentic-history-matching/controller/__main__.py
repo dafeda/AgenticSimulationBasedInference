@@ -5,22 +5,24 @@ from pathlib import Path
 from time import perf_counter
 
 from controller.artifacts import export_run
-from controller.config import load_config
-from controller.experiment import evaluate_selection, prepare_case
+from controller.config import RunConfig, load_config
+from controller.experiment import Evidence, acquire_monitor, evaluate_selection, prepare_case
 from controller.progress import ProgressSection, logger, terminal_progress
 from controller.proposer import run_agent_search
 from controller.search import SearchController
+from controller.well_design import choose_monitor
 from pressure_case import PressureCase
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Infer flow barriers from synthetic pressure observations "
+            "Locate faults from synthetic pressure observations "
             "with a live LLM through a Pydantic AI model provider"
         ),
         epilog=(
-            "LLM proposes model structures; ES-MDA fits permeability parameters. "
+            "The LLM proposes fault placements; ES-MDA fits their contrasts. "
+            "Adaptive mode chooses one passive observation well by expected information gain. "
             "Truth and final observations are withheld during search. "
             "Live requests may incur provider charges. "
             "Progress and a short final summary are written to stderr. "
@@ -53,20 +55,75 @@ def main() -> None:
         )
         logger.info("Preparing synthetic observations; truth and final readings stay protected")
         case = PressureCase()
+        if config.adaptive_well:
+            # The first search ends before the production pulse and any monitor measurements.
+            decision_time = case.conditioning_end_s
+            case = PressureCase(validation_end_s=decision_time, final_end_s=decision_time)
         evidence, protected = prepare_case(case)
-        logger.info("Search started: fit the homogeneous baseline, then request LLM proposals")
-        search_controller = SearchController(
-            evidence.conditioning_pa,
-            evidence.validation_pa,
-            case=case,
-            realizations=config.realizations,
-            seed=config.seed,
-            max_evaluations=config.max_evaluations,
-            max_model_calls=config.max_model_calls,
-        )
-        logger.info("Starting agent-guided history-matching search")
-        selection, transcript = run_agent_search(search_controller, config.model)
+        logger.info("Search started: evaluate the no-fault baseline, then request fault placements")
+        selection, transcript = run_agent_search(_search(case, evidence, config), config.model)
+        initial_selection = None
+        initial_transcript = ""
+        well_design = None
+        if config.adaptive_well:
+            initial_selection, initial_transcript = selection, transcript
+            initial_id = selection.summary["selected_candidate_id"]
+            initial_hypothesis = selection.candidates[initial_id].hypothesis
+
+            design = choose_monitor(
+                case, evidence.host_permeability_m2, evidence.conditioning_pa, config.seed
+            )
+            well_design = design.summary
+            best = well_design["site_ranking"][0]
+            x, y = best["site_m"]
+            logger.info(
+                "Passive monitor committed at (%.1f, %.1f) m: %.2f expected additional bits",
+                x,
+                y,
+                best["additional_information_bits"],
+            )
+            first_readings = evidence.conditioning_pa.size
+            case, evidence, protected = acquire_monitor(case, evidence, protected, design.site)
+            acquired = evidence.conditioning_pa[first_readings:].reshape(-1, len(case.gauge_ids))
+            probabilities = design.acquired_probabilities(case, acquired)
+            well_design["layout_probabilities_after_acquisition"] = probabilities
+            logger.info("Starting fault search with the new monitor observations")
+            selection, transcript = run_agent_search(
+                _search(case, evidence, config),
+                config.model,
+                follow_up={
+                    "previous_selected_hypothesis": initial_hypothesis.specification(case),
+                    "previous_evaluations": [
+                        {
+                            "hypothesis": fit.hypothesis.specification(case),
+                            "conditioning_rmse_pa": fit.summary["conditioning_rmse_final_pa"],
+                        }
+                        for fit in initial_selection.candidates.values()
+                    ],
+                    "selected_site_m": best["site_m"],
+                    "additional_information_bits": best["additional_information_bits"],
+                    "suggested_layouts": [item["hypothesis"] for item in probabilities[:5]],
+                },
+            )
+
         report, images = evaluate_selection(evidence, protected, selection, case)
+        if initial_selection is not None:
+            report["adaptive_well"] = {
+                "well_count": len(case.gauge_ids),
+                "selected_site_m": well_design["selected_site_m"],
+                "additional_information_bits": best["additional_information_bits"],
+                "west_only": {
+                    "selected_hypothesis": initial_hypothesis.specification(case),
+                    "structural_truth_recovered": initial_hypothesis == protected.hypothesis,
+                    "fault_placement_recovery": {
+                        fault.orientation: fault in initial_hypothesis.faults
+                        for fault in protected.hypothesis.faults
+                    },
+                    "model_calls": initial_selection.summary["model_calls"],
+                    "simulator_calls": initial_selection.summary["simulator_calls"],
+                },
+                "design_simulator_calls": well_design["simulator_calls"],
+            }
         exports = ()
         if output is not None:
             logger.info("Exporting run artifacts: %s", output)
@@ -79,8 +136,24 @@ def main() -> None:
                 transcript=transcript,
                 report=report,
                 images=images,
+                initial_selection=initial_selection,
+                initial_transcript=initial_transcript,
+                well_design=well_design,
             )
         _log_summary(report, perf_counter() - started, exports)
+
+
+def _search(case: PressureCase, evidence: Evidence, config: RunConfig) -> SearchController:
+    return SearchController(
+        evidence.conditioning_pa,
+        evidence.validation_pa,
+        case=case,
+        host_permeability_m2=evidence.host_permeability_m2,
+        realizations=config.realizations,
+        seed=config.seed,
+        max_evaluations=config.max_evaluations,
+        max_model_calls=config.max_model_calls,
+    )
 
 
 def _log_summary(
@@ -94,12 +167,35 @@ def _log_summary(
     )
     hypothesis = selected["hypothesis"]
     structure = str(report["selected_family"]).replace("_", " ").capitalize()
-    if hypothesis["kind"] == "band":
+    if hypothesis["kind"] == "fault":
+        structure += f", center {hypothesis['center_fraction']:.1%}"
+    elif hypothesis["kind"] == "fault_pair":
         structure += (
-            f", center {hypothesis['center_fraction']:.1%}"
-            f", width {hypothesis['width_fraction']:.1%}"
+            f", x-center {hypothesis['vertical_center_fraction']:.1%}"
+            f", y-center {hypothesis['horizontal_center_fraction']:.1%}"
         )
     scores = selected["final"]
+    placements = report["fault_placement_recovery"]
+    adaptive = report.get("adaptive_well")
+    resources = (
+        f"Resources: {report['model_calls']} LLM requests; "
+        f"{report['simulator_calls']} search simulator calls"
+    )
+    adaptive_details = ()
+    if adaptive is not None:
+        west = adaptive["west_only"]
+        x, y = adaptive["selected_site_m"]
+        recovered = sum(west["fault_placement_recovery"].values())
+        adaptive_details = (
+            f"Passive well: ({x:g}, {y:g}) m; "
+            f"{adaptive['additional_information_bits']:.2f} expected additional bits",
+            f"Fault placements recovered with west well only: {recovered}/{len(placements)}",
+        )
+        resources = (
+            f"Resources: {west['model_calls'] + report['model_calls']} LLM requests; "
+            f"{west['simulator_calls'] + report['simulator_calls']} search + "
+            f"{adaptive['design_simulator_calls']} design simulator calls"
+        )
     logger.info(
         ProgressSection(
             "EXPERIMENT COMPLETE",
@@ -107,13 +203,12 @@ def _log_summary(
                 f"Search outcome: {str(report['search_outcome']).capitalize()} "
                 "(conditioning/validation checks)",
                 f"Selected structure: {structure}",
-                "Structural truth recovered: "
-                f"{'Yes' if report['structural_truth_recovered'] else 'No'}",
+                *adaptive_details,
+                f"Fault placements recovered: {sum(placements.values())}/{len(placements)}",
                 f"Protected final pressure RMSE: {scores['rmse_pa']:,.0f} Pa",
                 f"Protected final 90% interval coverage: {scores['coverage_90']:.1%} "
                 "of observations",
-                f"Resources: {report['model_calls']} LLM requests; "
-                f"{report['simulator_calls']} simulator calls",
+                resources,
                 f"Run complete in {elapsed_seconds:.2f}s",
                 *(f"Saved: {path}" for path in exports),
             ),

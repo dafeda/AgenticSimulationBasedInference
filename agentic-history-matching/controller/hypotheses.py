@@ -1,35 +1,40 @@
-"""Check allowed permeability patterns and identify proposals covering the same grid cells."""
+"""Validate fault placements and identify proposals covering the same grid cells."""
 
 import hashlib
 import json
 from dataclasses import dataclass
+from math import floor
 from typing import Literal
 
-import numpy as np
 from pydantic import BaseModel, Field, TypeAdapter
 
-from numerical.geology import BandGeometry, Family, band_cells
+from numerical.geology import FaultGeometry, FaultOrientation
 from pressure_case import PressureCase
 
-MAX_BAND_WIDTH = 0.5
+
+class NoFaultProposal(BaseModel, extra="forbid", strict=True):
+    """Use the shared host permeability map directly."""
+
+    kind: Literal["no_fault"]
 
 
-class HomogeneousProposal(BaseModel, extra="forbid", strict=True):
-    """Propose the same permeability in every cell."""
+class FaultProposal(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
+    """Propose a fault with fixed width and grid-aligned geometry."""
 
-    kind: Literal["homogeneous"]
-
-
-class BandProposal(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
-    """Propose one low-permeability band, with controller-checked grid geometry."""
-
-    kind: Literal["band"]
-    orientation: Literal["vertical", "horizontal"]
+    kind: Literal["fault"]
+    orientation: FaultOrientation
     center_fraction: float = Field(ge=0, le=1)
-    width_fraction: float = Field(gt=0, le=MAX_BAND_WIDTH)
 
 
-type Proposal = HomogeneousProposal | BandProposal
+class FaultPairProposal(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
+    """Place one vertical and one horizontal fault, each on a grid line."""
+
+    kind: Literal["fault_pair"]
+    vertical_center_fraction: float = Field(ge=0, le=1, description="Center along x")
+    horizontal_center_fraction: float = Field(ge=0, le=1, description="Center along y")
+
+
+type Proposal = NoFaultProposal | FaultProposal | FaultPairProposal
 
 _PROPOSAL_ADAPTER: TypeAdapter[Proposal] = TypeAdapter(Proposal)
 
@@ -41,73 +46,72 @@ def parse_proposal(specification: object) -> Proposal:
 
 @dataclass(frozen=True)
 class Hypothesis:
-    """Select a hypothesis without changing inference policy.
+    """Use the shared host map with fixed faults, ordered vertical then horizontal."""
 
-    Parameters
-    ----------
-    family : Family
-        Reviewed permeability family.
-    geometry : BandGeometry or None, optional
-        Fixed geometry.
-    """
+    faults: tuple[FaultGeometry, ...] = ()
 
-    family: Family
-    geometry: BandGeometry | None = None
+    @property
+    def family(self) -> str:
+        if not self.faults:
+            return "no_fault"
+        if len(self.faults) == 1:
+            return f"{self.faults[0].orientation}_fault"
+        return "fault_pair"
 
-    def specification(self) -> dict[str, object]:
-        if self.family == Family.HOMOGENEOUS:
-            return {"kind": "homogeneous"}
+    @property
+    def contrast_names(self) -> tuple[str, ...]:
+        if len(self.faults) == 1:
+            return ("fault_contrast",)
+        return tuple(f"{fault.orientation}_fault_contrast" for fault in self.faults)
+
+    def specification(self, case: PressureCase) -> dict[str, object]:
+        if not self.faults:
+            return {"kind": "no_fault"}
+        if len(self.faults) == 1:
+            fault = self.faults[0]
+            return {
+                "kind": "fault",
+                "orientation": fault.orientation,
+                "center_fraction": fault.center_index / case.grid_size,
+            }
         return {
-            "kind": "band",
-            "orientation": "vertical" if self.family == Family.VERTICAL_BAND else "horizontal",
-            "center_fraction": self.geometry.center_fraction,
-            "width_fraction": self.geometry.width_fraction,
+            "kind": "fault_pair",
+            **{
+                f"{fault.orientation}_center_fraction": fault.center_index / case.grid_size
+                for fault in self.faults
+            },
         }
 
     def identifier(self, case: PressureCase) -> str:
-        """Reuse equivalent rasterized geometries, not just identical submitted JSON."""
-        identity = {"family": self.family.value}
-        if self.geometry is not None:
-            identity["cells"] = np.flatnonzero(band_cells(case, self.geometry)).tolist()
-        encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
-        return "h_" + hashlib.sha256(encoded).hexdigest()[:24]
+        """Reuse proposals that snap to the same fault layout."""
+        encoded = json.dumps(self.specification(case), sort_keys=True, separators=(",", ":"))
+        return "h_" + hashlib.sha256(encoded.encode()).hexdigest()[:24]
 
 
 def build_hypothesis(proposal: Proposal, case: PressureCase) -> Hypothesis:
-    """Build a hypothesis and validate any band geometry against the case."""
-    if isinstance(proposal, HomogeneousProposal):
-        return Hypothesis(Family.HOMOGENEOUS)
-    geometry = BandGeometry(
-        center_fraction=proposal.center_fraction,
-        width_fraction=proposal.width_fraction,
-    )
-    validate_band_geometry(geometry, case)
-    family = Family.VERTICAL_BAND if proposal.orientation == "vertical" else Family.HORIZONTAL_BAND
-    return Hypothesis(family, geometry)
-
-
-def band_width_bounds(case: PressureCase) -> tuple[float, float]:
-    """Return the narrowest resolvable and widest allowed band width, as domain fractions."""
-    return 2 / case.grid_size, MAX_BAND_WIDTH
-
-
-def validate_band_geometry(geometry: BandGeometry, case: PressureCase) -> None:
-    """Validate a band's geometry.
-
-    Parameters
-    ----------
-    geometry : BandGeometry
-        Band geometry must be finite, within the domain, and sufficiently resolved.
-    """
-    center = geometry.center_fraction
-    width = geometry.width_fraction
-    narrowest, widest = band_width_bounds(case)
-    if not narrowest - 1e-12 <= width <= widest:
-        raise ValueError(f"band width must lie in [{narrowest}, {widest}]")
-    if not width / 2 <= center <= 1 - width / 2:
-        raise ValueError("band must lie inside the domain")
-    cells = np.flatnonzero(band_cells(case, geometry))
-    if cells.size < 2 or cells[0] == 0 or cells[-1] == case.grid_size - 1:
-        raise ValueError(
-            "band must span at least two grid rows/columns with background material on both sides"
+    """Resolve requested centers to grid lines with rock on either side."""
+    if isinstance(proposal, NoFaultProposal):
+        return Hypothesis()
+    if isinstance(proposal, FaultProposal):
+        return Hypothesis((_fault_geometry(case, proposal.orientation, proposal.center_fraction),))
+    return Hypothesis(
+        (
+            _fault_geometry(case, "vertical", proposal.vertical_center_fraction),
+            _fault_geometry(case, "horizontal", proposal.horizontal_center_fraction),
         )
+    )
+
+
+def _fault_geometry(
+    case: PressureCase, orientation: FaultOrientation, center_fraction: float
+) -> FaultGeometry:
+    lower, upper = fault_center_bounds(case)
+    if not lower <= center_fraction <= upper:
+        raise ValueError(f"{orientation} fault center must lie in [{lower:g}, {upper:g}]")
+    center_index = floor(center_fraction * case.grid_size + 0.5)
+    return FaultGeometry(orientation, center_index)
+
+
+def fault_center_bounds(case: PressureCase) -> tuple[float, float]:
+    """Return center bounds as domain fractions, leaving a host cell on either side."""
+    return 2 / case.grid_size, (case.grid_size - 2) / case.grid_size

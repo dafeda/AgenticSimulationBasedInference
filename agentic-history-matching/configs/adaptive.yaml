@@ -1,0 +1,10 @@
+# Start with the west well and then acquire one passive observation well.
+model: openai-responses:gpt-6.1-sol
+adaptive_well: true
+output: ../runs/adaptive-well-01
+
+# The budgets below apply to each round of LLM fault search.
+realizations: 50
+seed: 7
+max_evaluations: 4
+max_model_calls: 6

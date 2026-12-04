@@ -7,9 +7,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 from controller.candidate import NUMBER_OF_ITERATIONS, CandidateFit, condition_candidate
-from controller.hypotheses import band_width_bounds, build_hypothesis, parse_proposal
+from controller.hypotheses import build_hypothesis, fault_center_bounds, parse_proposal
 from controller.local import LocalExecutor
 from controller.progress import ProgressSection, logger
+from numerical.geology import host_specification
 from numerical.pressure import PressureModel
 from pressure_case import PressureCase
 
@@ -35,6 +36,7 @@ class SearchController:
         conditioning: NDArray[np.float64],
         validation: NDArray[np.float64],
         case: PressureCase,
+        host_permeability_m2: NDArray[np.float64],
         realizations: int,
         seed: int,
         max_evaluations: int,
@@ -43,11 +45,12 @@ class SearchController:
         self.case = case
         self.conditioning = conditioning
         self.validation = validation
+        self.host_permeability_m2 = host_permeability_m2
         self.realizations = realizations
         self.seed = seed
         self.max_model_calls = max_model_calls
-        self.planned_calls = (NUMBER_OF_ITERATIONS + 1) * realizations
-        self.max_simulations = self.planned_calls * max_evaluations
+        self.fault_simulations = (NUMBER_OF_ITERATIONS + 1) * realizations
+        self.max_simulations = 1 + self.fault_simulations * (max_evaluations - 1)
         self.max_evaluations = max_evaluations
         self.adequacy_threshold_pa = 2 * self.case.observation_std_pa
         self.model = PressureModel(self.case)
@@ -55,22 +58,24 @@ class SearchController:
         self._model_calls: list[dict[str, str]] = []
         self._selection: FrozenSelection | None = None
         logger.info(
-            "Search budgets: candidates<=%d; simulator calls<=%d (%d per candidate); "
-            "model requests<=%d",
+            "Search budgets: candidates<=%d; simulator calls<=%d "
+            "(1 baseline, %d per candidate with faults); model requests<=%d",
             self.max_evaluations,
             self.max_simulations,
-            self.planned_calls,
+            self.fault_simulations,
             self.max_model_calls,
         )
         logger.info(
             "Scores in Pa: RMSE=root mean squared error; "
             "CRPS=continuous ranked probability score (lower is better)"
         )
-        logger.info(
-            "Pressure-error check: conditioning and validation RMSE<=%.2f Pa; "
-            "passing is not proof of geological truth",
-            self.adequacy_threshold_pa,
+        self.ranking_metric = "validation CRPS" if self.validation.size else "conditioning RMSE"
+        self.adequacy_rule = (
+            "conditioning and validation RMSE <= 2 observation standard deviations"
+            if self.validation.size
+            else "conditioning RMSE <= 2 observation standard deviations"
         )
+        logger.info("Pressure-error check: %s; passing is not proof of geology", self.adequacy_rule)
 
     def evaluate(self, specification: object, reason: str) -> dict[str, object]:
         """Validate and evaluate one hypothesis inline, reusing equivalent evaluations.
@@ -82,6 +87,9 @@ class SearchController:
         try:
             proposal = parse_proposal(specification)
             hypothesis = build_hypothesis(proposal, self.case)
+            faults = hypothesis.faults
+            if faults and not self._evaluations:
+                raise ValueError("evaluate the no-fault baseline before fault candidates")
             identifier = hypothesis.identifier(self.case)
             existing = self._evaluations.get(identifier)
             if existing is None and len(self._evaluations) >= self.max_evaluations:
@@ -89,19 +97,19 @@ class SearchController:
         except ValueError as error:
             raise ProposalRejected(str(error)) from error
         details = (f"ID: {identifier}",)
-        if hypothesis.geometry is None:
-            details += ("Structure: homogeneous permeability",)
+        if not faults:
+            details += ("Structure: no fault; shared host permeability",)
+            planned_calls = 1
         else:
-            geometry = hypothesis.geometry
-            orientation = hypothesis.specification()["orientation"]
-            axis = "x" if orientation == "vertical" else "y"
-            details += (
-                f"Structure: {orientation} low-permeability band",
-                f"Center: {geometry.center_fraction}; width: {geometry.width_fraction} "
-                "(domain fractions)",
-                f"Extent: {axis}={geometry.center_fraction - geometry.width_fraction / 2:.6g}"
-                f"..{geometry.center_fraction + geometry.width_fraction / 2:.6g}",
-            )
+            cell_width_m = self.case.length_m / self.case.grid_size
+            details += (f"Fault width: {2 * cell_width_m:g} m",)
+            for fault in faults:
+                axis = "x" if fault.orientation == "vertical" else "y"
+                center_m = fault.center_index * cell_width_m
+                details += (
+                    f"{fault.orientation.capitalize()} fault center: {axis}={center_m:g} m",
+                )
+            planned_calls = self.fault_simulations
         if existing is not None:
             logger.info(
                 ProgressSection(
@@ -124,12 +132,12 @@ class SearchController:
                 f"{title} - CANDIDATE {count + 1}/{self.max_evaluations}",
                 (
                     *details,
-                    f"Evaluating inline; at most {self.planned_calls} simulator calls",
+                    f"Evaluating inline; at most {planned_calls} simulator calls",
                 ),
                 rationale=reason,
             )
         )
-        executor = LocalExecutor(self.model, self.planned_calls)
+        executor = LocalExecutor(self.model, self.host_permeability_m2, planned_calls)
         fit = condition_candidate(
             hypothesis,
             executor,
@@ -148,10 +156,16 @@ class SearchController:
                 (
                     f"ID: {identifier}",
                     f"Conditioning RMSE: {result['conditioning_rmse_final_pa']:.2f} Pa",
-                    f"Validation RMSE: {result['validation']['rmse_pa']:.2f} Pa",
-                    f"Validation CRPS: {result['validation']['crps_pa']:.2f} Pa (lower is better)",
+                    *(
+                        (
+                            f"Validation RMSE: {result['validation']['rmse_pa']:.2f} Pa",
+                            f"Validation CRPS: {result['validation']['crps_pa']:.2f} Pa",
+                        )
+                        if self.validation.size
+                        else ()
+                    ),
                     f"Pressure-error check: {pressure_check}",
-                    f"Simulator calls: {executor.simulations}/{self.planned_calls}; "
+                    f"Simulator calls: {executor.simulations}/{planned_calls}; "
                     f"elapsed time: {result['wall_seconds']:.2f}s",
                 ),
             )
@@ -178,21 +192,21 @@ class SearchController:
         return deepcopy(
             {
                 "run_id": candidate_id,
-                "hypothesis": fit.hypothesis.specification(),
+                "hypothesis": result["hypothesis"],
                 "reason": reason,
                 "result": public_result,
             }
         )
 
     def adequate(self, result: dict[str, object]) -> bool:
-        """Require conditioning and validation RMSE <= twice the observation-error std.
+        """Require observed pressure errors <= twice the observation-error std.
 
         The 2x cutoff is a heuristic allowance for noise and model mismatch,
         not a statistically calibrated acceptance test.
         """
-        return (
-            result["conditioning_rmse_final_pa"] <= self.adequacy_threshold_pa
-            and result["validation"]["rmse_pa"] <= self.adequacy_threshold_pa
+        return result["conditioning_rmse_final_pa"] <= self.adequacy_threshold_pa and (
+            not self.validation.size
+            or result["validation"]["rmse_pa"] <= self.adequacy_threshold_pa
         )
 
     def _charged_simulator_calls(self) -> int:
@@ -204,7 +218,7 @@ class SearchController:
         simulator_calls = self._charged_simulator_calls()
         selection = self._selection
         return {
-            "schema_version": 3,
+            "schema_version": 5,
             "closed": selection is not None,
             "outcome": selection.summary["outcome"] if selection is not None else None,
             "reason": selection.summary["reason"] if selection is not None else None,
@@ -236,10 +250,11 @@ class SearchController:
         Public means agent-visible. Validation scores arrive through public_evaluation.
         Gauges are colocated with wells, and observations follow well order.
         """
-        values = self.conditioning.reshape(-1, len(self.case.gauge_ids))
+        values = self.case.conditioning_matrix(self.case.pressure_change_bar(self.conditioning))
         return {
-            "schema_version": 3,
+            "schema_version": 5,
             "physics": self.case.settings(),
+            "host_permeability": host_specification(),
             "boundary_condition": self.case.boundary_condition,
             "gauge_ids": list(self.case.gauge_ids),
             "well_positions_fraction": self.case.well_positions.tolist(),
@@ -247,29 +262,30 @@ class SearchController:
             "observation_order": "time, then well",
             "rates_m3_s": self.case.rates.tolist(),
             "times_hours": (self.case.observation_times_s[: values.shape[0]] / 3600).tolist(),
-            "observed_pressure_change_bar": self.case.pressure_change_bar(values).tolist(),
+            "observed_pressure_change_bar": values.tolist(),
             "hypothesis_grammar": {
-                "kinds": ["band"],
+                "kinds": ["fault", "fault_pair"],
                 "orientations": ["vertical", "horizontal"],
-                "band_width_bounds": list(band_width_bounds(self.case)),
+                "fault_center_bounds": list(fault_center_bounds(self.case)),
+                "fault_width_m": 2 * self.case.length_m / self.case.grid_size,
                 "geometry_rule": (
-                    "center_fraction and width_fraction are fractions of the domain length; "
-                    "vertical bands span all y, horizontal bands all x; "
-                    "band inside domain, at least two grid rows/columns, background on both sides"
+                    "propose one fault or one of each orientation; center fractions are along x "
+                    "for vertical faults or y for horizontal faults; centers snap to grid lines; "
+                    "each fault spans the other axis and covers two adjacent cells with host "
+                    "rock on either side"
                 ),
+                "intersection_rule": "the lower permeability multiplier applies at the crossing",
                 "conditioned_parameters": [
-                    "background permeability (mD)",
-                    "band/background permeability ratio, when a band is present",
+                    "one contrast (faulted / unfaulted permeability ratio) per fault",
                 ],
                 "fixed_inference": (
-                    f"{self.realizations} ensemble realizations; "
-                    f"{NUMBER_OF_ITERATIONS} equal-inflation ES-MDA updates; "
-                    "fixed priors and independent Gaussian observation error"
+                    "fixed shared host map; one simulation for the no-fault baseline; "
+                    f"{self.realizations} realizations and {NUMBER_OF_ITERATIONS} equal-inflation "
+                    "ES-MDA updates for fault candidates; independent Gaussian observation error"
                 ),
             },
             "adequacy_rule": (
-                "conditioning and validation RMSE <= 2 observation standard deviations; "
-                "prototype error check, not proof of geological truth"
+                self.adequacy_rule + "; prototype error check, not proof of geological truth"
             ),
         }
 
@@ -281,25 +297,32 @@ class SearchController:
         records = [
             {**fit.summary, "candidate_id": identifier} for identifier, fit in candidates.items()
         ]
-        ranked = sorted(records, key=lambda record: record["validation"]["crps_pa"])
+        ranked = sorted(
+            records,
+            key=lambda record: (
+                record["validation"]["crps_pa"]
+                if self.validation.size
+                else record["conditioning_rmse_final_pa"]
+            ),
+        )
         if outcome == "adequate" and not self.adequate(ranked[0]):
             raise ValueError(
-                "best evaluated hypothesis fails the pressure-error check: "
-                "fitting and validation RMSE must both be <= "
-                "twice the measurement-noise standard deviation"
+                f"best evaluated hypothesis fails the pressure-error check: {self.adequacy_rule}"
             )
         models = dict.fromkeys((call["provider"], call["model"]) for call in self._model_calls)
         summary = {
-            "schema_version": 3,
+            "schema_version": 5,
             "status": "succeeded",
             "outcome": outcome,
             "reason": reason,
             "candidates": records,
             "selected_candidate_id": ranked[0]["candidate_id"],
             "selected_family": ranked[0]["family"],
-            "validation_ranking": [record["candidate_id"] for record in ranked],
+            ("validation_ranking" if self.validation.size else "conditioning_ranking"): [
+                record["candidate_id"] for record in ranked
+            ],
             "selection_rule": (
-                "lowest validation CRPS among tested hypotheses; adequacy checked separately"
+                f"lowest {self.ranking_metric} among tested hypotheses; adequacy checked separately"
             ),
             "simulator_calls": self._charged_simulator_calls(),
             "wall_seconds": sum(record.get("wall_seconds", 0) for record in records),
@@ -310,15 +333,15 @@ class SearchController:
             "proposer_mode": "live_llm",
         }
         settings = {
-            "schema_version": 3,
+            "schema_version": 5,
+            "case": self.case.settings(),
             "realizations": self.realizations,
             "seed": self.seed,
+            "host_permeability": host_specification(),
             "max_simulations": self.max_simulations,
             "max_evaluations": self.max_evaluations,
             "max_model_calls": self.max_model_calls,
-            "adequacy_rule": (
-                "conditioning and validation RMSE <= 2 observation standard deviations"
-            ),
+            "adequacy_rule": self.adequacy_rule,
             "mode": "hypothesis_search",
         }
         self._selection = FrozenSelection(summary, candidates, settings)
@@ -335,12 +358,14 @@ class SearchController:
         )
         for position, record in enumerate(ranked, start=1):
             logger.info(
-                "Validation rank %d: %s (%s); CRPS=%.2f Pa (lower is better); "
-                "pressure-error check=%s",
+                "Rank %d: %s (%s); %s=%.2f Pa (lower is better); pressure-error check=%s",
                 position,
                 record["candidate_id"],
                 record["family"],
-                record["validation"]["crps_pa"],
+                self.ranking_metric,
+                record["validation"]["crps_pa"]
+                if self.validation.size
+                else record["conditioning_rmse_final_pa"],
                 "passed" if self.adequate(record) else "failed",
             )
         logger.info(
