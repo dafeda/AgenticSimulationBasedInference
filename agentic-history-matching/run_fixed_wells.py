@@ -1,54 +1,38 @@
-"""Run preparation, live LLM search, and protected evaluation from one YAML config."""
+"""Infer a hidden permeability band from four fixed wells."""
 
 import argparse
 from pathlib import Path
 from time import perf_counter
 
-from controller.artifacts import export_run
-from controller.config import load_config
-from controller.experiment import evaluate_selection, prepare_case
+from pydantic_ai.models import Model
+
 from controller.progress import ProgressSection, logger, terminal_progress
-from controller.proposer import run_agent_search
-from controller.search import SearchController
-from pressure_case import PressureCase
+from fixed_wells.artifacts import export_run
+from fixed_wells.experiment import evaluate_selection, prepare_case
+from fixed_wells.pressure_case import PressureCase
+from fixed_wells.proposer import run_agent_search
+from fixed_wells.search import SearchController
+
+MODEL = "github-copilot:claude-sonnet-5.5"
+REALIZATIONS = 50
+SEED = 7
+MAX_EVALUATIONS = 3  # Includes the homogeneous baseline.
+MAX_MODEL_CALLS = 6
+OUTPUT: Path | None = Path("runs/experiment-01")  # Relative to this file; None runs in memory.
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Infer flow barriers from synthetic pressure observations "
-            "with a live LLM through a Pydantic AI model provider"
-        ),
-        epilog=(
-            "LLM proposes model structures; ES-MDA fits permeability parameters. "
-            "Truth and final observations are withheld during search. "
-            "Live requests may incur provider charges. "
-            "Progress and a short final summary are written to stderr. "
-            "Set output in the YAML to export artifacts to a new directory."
-        ),
-    )
-    parser.add_argument(
-        "config",
-        type=Path,
-        help="YAML config",
-    )
-    args = parser.parse_args()
-
+def main(*, model: str | Model = MODEL, output: Path | None = OUTPUT) -> None:
     with terminal_progress():
         started = perf_counter()
-        logger.info("Loading config: %s", args.config)
-        config = load_config(args.config)
-        output = config.output
-        if output is not None and output.exists():
-            raise FileExistsError(
-                f"output already exists: {output}; choose a different output path "
-                "or delete it manually before running"
-            )
+        if output is not None:
+            output = (Path(__file__).resolve().parent / output).resolve()
+            if output.exists():
+                raise FileExistsError(f"output already exists: {output}; choose a new OUTPUT path")
         logger.info(
             "Run started: model=%s; realizations=%d; inference seed=%d; output=%s",
-            config.model,
-            config.realizations,
-            config.seed,
+            model,
+            REALIZATIONS,
+            SEED,
             output if output is not None else "disabled",
         )
         logger.info("Preparing synthetic observations; truth and final readings stay protected")
@@ -59,13 +43,13 @@ def main() -> None:
             evidence.conditioning_pa,
             evidence.validation_pa,
             case=case,
-            realizations=config.realizations,
-            seed=config.seed,
-            max_evaluations=config.max_evaluations,
-            max_model_calls=config.max_model_calls,
+            realizations=REALIZATIONS,
+            seed=SEED,
+            max_evaluations=MAX_EVALUATIONS,
+            max_model_calls=MAX_MODEL_CALLS,
         )
         logger.info("Starting agent-guided history-matching search")
-        selection, transcript = run_agent_search(search_controller, config.model)
+        selection, transcript = run_agent_search(search_controller, model)
         report, images = evaluate_selection(evidence, protected, selection, case)
         exports = ()
         if output is not None:
@@ -122,4 +106,5 @@ def _log_summary(
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
     main()
